@@ -1,0 +1,5 @@
+<!-- Keeps Meta Interaction SDK's grab components in Quest builds: the shapes add them by name at runtime,
+     so the build's code stripper can't see they're used. Put this file anywhere under Assets. -->
+<linker>
+  <assembly fullname="Oculus.Interaction" preserve="all" ignoreIfMissing="1"/>
+</linker>
