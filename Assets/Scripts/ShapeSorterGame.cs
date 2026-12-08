@@ -1,5 +1,14 @@
+using System;
+using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.Events;
+using TMPro;
+using Random = UnityEngine.Random;
+#if UNITY_EDITOR
+using UnityEditor;
+using UnityEditor.SceneManagement;
+#endif
 #if UNITY_6000_0_OR_NEWER
 using PhysicMat = UnityEngine.PhysicsMaterial;
 using PhysicMaterialCombine = UnityEngine.PhysicsMaterialCombine;
@@ -8,52 +17,98 @@ using PhysicMat = UnityEngine.PhysicMaterial;
 #endif
 
 // Shape-sorter game. Add this component by hand to the game surface (the table's leather "Play Area",
-// which has a BoxCollider). On Play it builds everything on that surface:
-//   - a solid box with 2 x columns shape holes (columns = 2..5), each hole a different shape picked at random from
-//     the 20 kinds (no repeats),
-//   - a red mat on each side of the box; the 7 cm shapes spawn on the mats in random colours: one per hole plus
-//     half as many again of other shapes that have no hole (2x5 board: 15 shapes, 2x2: 6), all different.
+// which has a BoxCollider). As soon as it is added it builds, IN THE EDITOR (saved in the scene):
+//   - the box carpet (violet), 2.5 cm bigger on every side than the biggest box (5 columns),
+//   - the two pieces carpets (red) left and right of it, 1 cm away; the shapes are placed on these,
+//   - the box, `columns` wide, with a closed lid,
+//   - the buttons in the Buttons list, in a row in front of the box carpet (-Z side), 3 x 2 cm, each with its name
+//     written on the surface; poking one (Meta Interaction SDK) runs its On Pressed,
+//   - a blank sheet of paper in front of the buttons; displays (a clock, text...) go on it as children of its
+//     "Paper" object (the Paper property), which is unscaled and sits on the paper's top.
+// Everything goes under a "Layout" child of the surface, so it moves with the table. Changing a setting rebuilds it;
+// right-click > "Rebuild Layout" rebuilds by hand (e.g. after resizing the surface).
+// On Play it puts all 20 shapes on the pieces carpets. Building blocks (public, for buttons or other scripts):
+//   - EmptyBox(): removes the holes, the lid is a plain slab again,
+//   - SetColumns(n): box size, 2..5 columns; rebuilds the box closed,
+//   - GenerateHoles(): 2 x columns holes in the lid, each a different shape picked at random (no repeats),
+//   - GeneratePieces(): new shapes on the pieces carpets: with holes one per hole plus half as many again of other
+//     shapes (2x5 board: 15, 2x2: 6), all different; with an empty box all 20. Random colours.
+// ShapeSorterRound (same object) puts them together: StartGame, StopGame (clock) and MainMenu.
 //
 // Detection (every physics step), the same whether a shape is placed gently, dropped, falls in on its own or is
 // pushed in:
 //   - the holes are real: each lid tile has a cut-out 5 mm wider than its shape all round and a pocket below it;
-//   - each hole has one hole volume: the hole's shape, from the pocket floor up to `band` (default 2 cm) above the
+//   - each hole has one hole volume: the hole's shape, from the pocket floor up to 2.5 cm above the
 //     entrance;
-//   1. locate: the shape is on the hole whose volume holds most of it (or touches it at all);
-//   2. identity: wrong shape = red, and nothing else is measured;
-//   3. right shape, two separate checks (each can be switched off), either one passing = green, else orange:
-//      - face check: for each face pair that fits (cube: any of its 3 axes, rectangle: up/down and ends, others:
-//        top/bottom) with its axis roughly vertical and an end in the hole volume, project BOTH faces straight
-//        down onto the hole; score = the worse of the two (share of the face over the opening and share of the
-//        opening covered). Tilt moves the two faces apart, so it lowers the score on its own. >= `fitOverlap`;
-//      - volume check: share of the shape's volume inside the hole volume. >= `volumeOverlap`;
-//   4. nothing on a hole: white;
-//   - a green shape that isn't held is guided into the hole (0.15 s). Grab it to take it out.
+//   1. shape check (also while held): of the holes whose band the shape is in, it is on the one holding most of its
+//      volume; wrong shape = red (nothing else measured), right shape = orange (area check on that hole only),
+//      no hole = white;
+//   2. on letting go: right shape with area >= `area` snaps into the hole (0.15 s), then physics;
+//   3. volume check, only after that snap: resting and all of it inside the hole volume = green. Green is not
+//      checked any more until the shape is grabbed, then it starts again at 1.
+//   - area: for each face pair (cube: any of its 3 axes, rectangle: up/down and ends, others: top/bottom) whose axis
+//     is within `axisAngle` (25 deg) of vertical and turned within `axisAngle` of a way it fits, the faces of the pair
+//     that are in the band are projected straight down onto the hole; score = the worse of them, each = share of the
+//     face over the opening (all of it over = 100%).
 // Shapes off the board for 15 s go back to a free spot on a mat.
 // "Show Debug" draws the hole volumes as blue wire outlines, and dots for the projected face points
 // (green = over the hole, red = not).
 public class ShapeSorterGame : MonoBehaviour
 {
     [Range(2, 5)] public int columns = 5;   // grid is 2 rows x this many columns
-    [Tooltip("Face check: how well the shape's two faces line up with the hole opening.")]
-    public bool useFaceCheck = true;
-    [Range(0.5f, 1f)] public float fitOverlap = 0.9f;
-    [Tooltip("Volume check, a second way to turn green: share of the right shape's volume inside the hole volume.")]
-    public bool useVolumeCheck = true;
-    [Range(0.5f, 1f)] public float volumeOverlap = 0.9f;
-    [Tooltip("The hole volume reaches this far above and below the hole entrance. It is used for both the colours and the snap.")]
-    [Range(0.005f, 0.05f)] public float band = 0.02f;
+    [Tooltip("Area check: how well the shape's two faces line up with the hole opening before it is dropped into the hole.")]
+    [Range(0.5f, 1f)] public float area = 0.9f;
+    [Tooltip("Area check only for a face pair whose axis is tilted at most this far from vertical, and turned at most this far from a way it fits the hole.")]
+    [Range(0f, 90f)] public float axisAngle = 25f;
     public bool showDebug;
-    public bool spawnOnStart = true;
+
+    [Header("Layout (built in the editor)")]
+    [Tooltip("Gap between the box carpet and each pieces carpet.")]
+    public float piecesCarpetGap = 0.01f;
+    [Tooltip("Gap between the box carpet's front (-Z) edge and the buttons.")]
+    public float buttonDistance = 0.02f;
+    [Tooltip("Gap between two buttons, edge to edge.")]
+    public float buttonGap = 0.09f;
+    [Tooltip("Width x depth of the paper in front of the buttons.")]
+    public Vector2 paperSize = new Vector2(0.24f, 0.07f);
+    [Tooltip("Gap between the buttons' name labels and the paper.")]
+    public float paperDistance = 0.01f;
+    public List<GameButton> buttons = new List<GameButton>();
+
+    [Serializable]
+    public class GameButton
+    {
+        [Tooltip("Written on the surface in front of the button.")]
+        public string name;
+        [Tooltip("What the button does: drag an object in and pick a function, like a UI Button's OnClick.")]
+        public UnityEvent onPressed = new UnityEvent();
+    }
+
+    // Made in the editor and saved in the scene.
+    [SerializeField, HideInInspector] Transform layout;   // carpets, box and buttons (same frame as the box)
+    [SerializeField, HideInInspector] Transform box;
+    [SerializeField, HideInInspector] GameObject lid;     // slab filling the lid's frame; replaced by the hole tiles
+    [SerializeField, HideInInspector] int boxColumns;
+    [SerializeField, HideInInspector] Transform paper;
+    [SerializeField, HideInInspector] TextMeshPro display;
+    [SerializeField, HideInInspector] string builtFor;
 
     const float Size = 0.07f;                       // every shape fits 7 cm
     const float SnapDuration = 0.15f;
+    const float Band = 0.025f;                      // the hole volume reaches 2.5 cm above the entrance
     const float Spacing = 0.12f;                    // hole to hole
     const float LidTop = 0.12f;                     // box height
     const float Protrude = 0.015f;                  // a fitted shape sticks out 1.5 cm
     const float PocketDepth = Size - Protrude;      // so a shape in a hole rests on the pocket floor
     const float Clearance = 0.005f;                 // hole is 5 mm wider than its shape all round
-    const float MatW = 0.3f, MatD = 0.4f, MatGap = 0.03f; // 3 x 4 spawn spots, 10 cm apart
+    const float MatW = 0.27f, MatD = 0.36f;          // pieces carpets: 3 x 4 spots, 9 cm apart
+    const float BoxCarpetT = 0.004f, MatT = 0.006f;  // carpet thickness; the box stands on its carpet
+    const float BoxCarpetMargin = 0.025f;            // box carpet: 2.5 cm past the biggest box (5 columns) all round
+    static readonly Color BoxCarpetColor = new Color(0.36f, 0.12f, 0.55f), PiecesCarpetColor = new Color(0.55f, 0.04f, 0.06f);
+    const float LidT = 0.02f, Inset = 0.01f;         // lid thickness; the body is 1 cm inside the lid's edge
+    const float PaperT = 0.001f;
+    const float LabelGap = 0.007f, LabelH = 0.016f;   // button name: gap from the button, height
+    const float ButtonW = 0.03f, ButtonD = 0.02f, ButtonBaseT = 0.004f, ButtonCapT = 0.008f;
     const float RespawnAfter = 15f;
     const int Grid = 10;                            // face sample grid (Grid x Grid, points outside the face dropped)
 
@@ -62,26 +117,23 @@ public class ShapeSorterGame : MonoBehaviour
         public ShapeKind kind;
         public Transform t;               // on the lid surface at the hole centre, up = out of the box
         public Vector2[] outline;
-        public Vector3[] zone;            // sample points over the outline, inside the band (local)
         public Renderer ring;
         public ShapeSorterPiece fitted;
         public Vector2[] cut;             // the real hole outline (shape + clearance)
-        public Vector2[] samples;         // grid points inside the shape's outline (what a fitting face must cover)
-        public float drawnBand;           // debug wire is built for this band
         public GameObject band;           // debug wire of the hole volume
-        public TextMesh label;            // debug: current overlap %
-        public float shown = -1f;         // face overlap shown this step (-1 = nothing on the hole)
-        public float shownVolume = -1f;   // volume overlap shown this step (-1 = not checked)
+        public TextMeshPro label;         // debug: everything measured on this hole this step
+        public float dS, dV, dA, dR, dT; // debug this step: selection volume, snap volume, area, rotation, tilt (-1 = not calculated)
+        public Bounds bandBounds;         // world box around the hole volume (pocket floor to band), quick test
     }
+
 
     enum Lamp { White, Red, Orange, Green }
 
     readonly List<Hole> holes = new List<Hole>();
     readonly List<ShapeSorterPiece> pieces = new List<ShapeSorterPiece>();
-    readonly List<Vector3> spawnSpots = new List<Vector3>(); // 12 per mat, local to the box
+    readonly List<Vector3> spawnSpots = new List<Vector3>(); // 12 per pieces carpet, local to the layout
     readonly List<Transform> debugDots = new List<Transform>();
     int dotsUsed;
-    Transform box;
     Material template, white, green, red, orange, debugBand, debugIn, debugOut;
 
     // ------------------------------------------------------------------ the board (this object's top face)
@@ -120,59 +172,67 @@ public class ShapeSorterGame : MonoBehaviour
         debugBand = Mat(new Color(0.2f, 0.6f, 1f));
         debugIn = Mat(new Color(0.1f, 1f, 0.2f));
         debugOut = Mat(new Color(1f, 0.1f, 0.1f));
-        BuildBox();
-        if (spawnOnStart) SpawnPieces();
+        if (layout == null || box == null) BuildLayout(); // not built in the editor: build it now
+        else if (boxColumns != Mathf.Clamp(columns, 2, 5)) BuildBoxBody();
+        GeneratePieces(); // main menu: closed box, all 20 shapes on the carpets
     }
 
-    // Builds (or rebuilds) the box with 2 x columns holes, one shape kind each, and the two mats.
-    [ContextMenu("Build Box")]
-    public void BuildBox()
+    // 12 spots per pieces carpet, local to the layout.
+    void FindSpawnSpots()
     {
-        ClearPieces();
-        if (box != null) Destroy(box.gameObject);
-        holes.Clear();
         spawnSpots.Clear();
-        debugDots.Clear();
-
-        int cols = Mathf.Clamp(columns, 2, 5), rows = 2;
-        var half = new Vector2(cols * Spacing / 2 + 0.015f, rows * Spacing / 2 + 0.02f);
-        box = new GameObject("Shape Sorter").transform; // not a child: the surface is scaled
-        box.SetPositionAndRotation(TopCenter, Quaternion.LookRotation(transform.forward, transform.up));
-
-        // Box, same look as before: a walnut body (1 cm inset) under a 2 cm mahogany lid that overhangs it.
-        // Built from parts that only touch, never overlap: a solid base up to the pocket floors, thin walls up to the
-        // lid, the lid's outer frame, and one lid tile per hole with a real cut-out and pocket walls (mesh colliders).
-        // Everything is closed, so nothing gets stuck inside.
-        // Slippery box surfaces, so a shape resting on a hole edge slides in or off instead of wedging there.
-        slippery = new PhysicMat { dynamicFriction = 0.1f, staticFriction = 0.1f, frictionCombine = PhysicMaterialCombine.Minimum };
-        var wood = Mat(new Color(0.25f, 0.13f, 0.07f));
-        var lidWood = Mat(new Color(0.42f, 0.16f, 0.09f));
-        const float lidT = 0.02f, inset = 0.01f;
-        float floorY = LidTop - PocketDepth, wallTop = LidTop - lidT;
-        float gx = cols * Spacing / 2, gz = rows * Spacing / 2; // tile grid
-        float bx = half.x - inset, bz = half.y - inset;         // body
-        Block("Base", -bx, bx, 0f, floorY, -bz, bz, wood);
-        foreach (var sx in new[] { -1f, 1f })
-        {
-            Block("Wall", Mathf.Min(sx * gx, sx * bx), Mathf.Max(sx * gx, sx * bx), floorY, wallTop, -bz, bz, wood);
-            Block("Lid Frame", Mathf.Min(sx * gx, sx * half.x), Mathf.Max(sx * gx, sx * half.x), wallTop, LidTop, -half.y, half.y, lidWood);
-        }
-        foreach (var sz in new[] { -1f, 1f })
-        {
-            Block("Wall", -gx, gx, floorY, wallTop, Mathf.Min(sz * gz, sz * bz), Mathf.Max(sz * gz, sz * bz), wood);
-            Block("Lid Frame", -gx, gx, wallTop, LidTop, Mathf.Min(sz * gz, sz * half.y), Mathf.Max(sz * gz, sz * half.y), lidWood);
-        }
-
-        // Red mats left and right, 12 spawn spots each (3 x 4); at most 15 of the 24 get used, so positions vary.
-        var carpet = Mat(new Color(0.55f, 0.04f, 0.06f));
+        float cx = CarpetHalf.x + piecesCarpetGap + MatW / 2;
         foreach (var side in new[] { -1f, 1f })
-        {
-            float cx = side * (half.x + MatGap + MatW / 2);
-            Cube("Spawn Mat", new Vector3(cx, 0.003f, 0), new Vector3(MatW, 0.006f, MatD), carpet);
-            for (int i = 0; i < 3; i++)      // 10 cm apart: shapes (up to 9.9 cm across turned) never overlap
+            for (int i = 0; i < 3; i++)      // 9 cm apart, shapes turned in right angles: they never overlap
                 for (int j = 0; j < 4; j++)
-                    spawnSpots.Add(new Vector3(cx + (i - 1) * MatW / 3, 0.006f, (j - 1.5f) * MatD / 4));
-        }
+                    spawnSpots.Add(new Vector3(side * cx + (i - 1) * MatW / 3, MatT, (j - 1.5f) * MatD / 4));
+    }
+
+    // Half size (x, z) of the box's lid for this many columns (2 rows).
+    static Vector2 BoxHalf(int cols) => new Vector2(cols * Spacing / 2 + 0.015f, 2 * Spacing / 2 + 0.02f);
+    Vector2 CarpetHalf => BoxHalf(5) + Vector2.one * BoxCarpetMargin;
+
+    // Columns of the box that is built (2 rows).
+    public int BoxColumns => boxColumns;
+
+    // Sets the box size (columns, 2..5) and rebuilds the box closed (no holes). Shapes stay where they are.
+    public void SetColumns(int n)
+    {
+        columns = Mathf.Clamp(n, 2, 5);
+        if (box == null || boxColumns == columns) return;
+        EmptyBox();
+        BuildBoxBody();
+    }
+
+    // Closes the box: removes the holes and fills the lid's frame with the plain slab. Shapes stay where they are.
+    [ContextMenu("Empty Box")]
+    public void EmptyBox()
+    {
+        foreach (var p in pieces) if (p != null) { p.fitted = null; p.snapTime = -1f; p.inside = false; }
+        foreach (var h in holes) if (h.t != null) Kill(h.t.gameObject);
+        holes.Clear();
+        allFittedSent = false;
+        if (lid == null) CloseLid();
+    }
+
+    // Raised once when every hole has its shape in it (all green).
+    public event Action AllFitted;
+    bool allFittedSent;
+
+    // Text on the paper (the size in the main menu; ShapeSorterRound shows its clock here).
+    public TextMeshPro Display => display;
+
+    // Cuts 2 x columns new holes into the lid, one shape kind each (random every time). Shapes in the old holes are
+    // let go; call GeneratePieces() after it for the round's shapes.
+    [ContextMenu("Generate Holes")]
+    public void GenerateHoles()
+    {
+        EmptyBox();
+        if (boxColumns != Mathf.Clamp(columns, 2, 5)) BuildBoxBody(); // columns changed in Play mode
+        if (lid != null) { Kill(lid); lid = null; } // the hole tiles fill the frame instead
+        if (slippery == null) slippery = Slippery();
+        var lidWood = Mat(LidWood);
+        int cols = boxColumns, rows = 2;
 
         // Unique shape per hole.
         var kinds = new List<ShapeKind>((ShapeKind[])System.Enum.GetValues(typeof(ShapeKind)));
@@ -183,10 +243,6 @@ public class ShapeSorterGame : MonoBehaviour
         {
             int c = i % cols, r = i / cols;
             var h = new Hole { kind = kinds[i], outline = ShapeSorterMeshes.Outline(kinds[i]) };
-            var zone = new List<Vector3>();
-            foreach (var y in new[] { -PocketDepth * 0.8f, -PocketDepth * 0.4f, 0f, band / 2 })
-                zone.AddRange(Samples(h.outline, (u, v) => new Vector3(u, y, v), 5));
-            h.zone = zone.ToArray();
             h.t = new GameObject(h.kind + " Hole").transform;
             h.t.SetParent(box, false);
             h.t.localPosition = new Vector3((c - (cols - 1) / 2f) * Spacing, LidTop, (r - 0.5f) * Spacing);
@@ -201,25 +257,28 @@ public class ShapeSorterGame : MonoBehaviour
 
             // Debug: the hole volume (hole shape, from the pocket floor to band above the entrance) as a blue wire outline.
             h.cut = cut;
-            var hs = Samples(h.outline, (u, v) => new Vector3(u, 0, v));
-            h.samples = new Vector2[hs.Length];
-            for (int k = 0; k < hs.Length; k++) h.samples[k] = new Vector2(hs[k].x, hs[k].z);
+            BandBounds(h);
             h.band = new GameObject("Debug Hole Volume");
             h.band.transform.SetParent(h.t, false);
-            WirePrism(h.band.transform, cut, -PocketDepth, band, debugBand);
-            h.drawnBand = band;
+            WirePrism(h.band.transform, cut, -PocketDepth, Band, debugBand);
             h.band.SetActive(false);
             h.label = Label(h.t, Vector3.up * 0.06f);
             holes.Add(h);
         }
     }
 
-    // Deletes all shapes (also the ones in holes) and spawns one per hole plus 50% extra shapes with no hole
-    // (rounded up, all different) on the mats, random colours.
-    [ContextMenu("Spawn Pieces")]
-    public void SpawnPieces()
+    // Deletes all shapes (also the ones in holes) and puts new ones on the pieces carpets, random colours:
+    //   - box with holes: one per hole plus 50% extra shapes with no hole (rounded up, all different),
+    //   - empty box: all 20 shapes.
+    [ContextMenu("Generate Pieces")]
+    public void GeneratePieces()
     {
         ClearPieces();
+        if (holes.Count == 0)
+        {
+            foreach (ShapeKind k in Enum.GetValues(typeof(ShapeKind))) pieces.Add(CreatePiece(k));
+            return;
+        }
         var others = new List<ShapeKind>((ShapeKind[])System.Enum.GetValues(typeof(ShapeKind)));
         foreach (var h in holes)
         {
@@ -234,7 +293,7 @@ public class ShapeSorterGame : MonoBehaviour
     public void ClearPieces()
     {
         foreach (var h in holes) h.fitted = null;
-        foreach (var p in pieces) if (p != null) Destroy(p.gameObject);
+        foreach (var p in pieces) if (p != null) Kill(p.gameObject);
         pieces.Clear();
     }
 
@@ -285,19 +344,20 @@ public class ShapeSorterGame : MonoBehaviour
     // A random free spawn spot on either mat (free = no other shape near it), random turn.
     void PlaceOnMat(ShapeSorterPiece piece)
     {
+        if (spawnSpots.Count == 0) FindSpawnSpots();
         var free = new List<Vector3>();
         foreach (var s in spawnSpots)
         {
-            Vector3 w = box.TransformPoint(s);
+            Vector3 w = layout.TransformPoint(s);
             bool taken = false;
             foreach (var other in pieces)
                 if (other != null && other != piece && Vector3.Distance(other.transform.position, w) < 0.06f) { taken = true; break; }
             if (!taken) free.Add(w);
         }
         bool found = free.Count > 0;
-        Vector3 spot = found ? free[Random.Range(0, free.Count)] : box.TransformPoint(spawnSpots[Random.Range(0, spawnSpots.Count)]);
-        Vector3 pos = spot + box.up * (Size / 2 + (found ? 0.005f : 0.15f)); // all full: drop on top
-        Quaternion rot = Quaternion.AngleAxis(Random.Range(0f, 360f), box.up) * box.rotation;
+        Vector3 spot = found ? free[Random.Range(0, free.Count)] : layout.TransformPoint(spawnSpots[Random.Range(0, spawnSpots.Count)]);
+        Vector3 pos = spot + layout.up * (Size / 2 + (found ? 0.005f : 0.15f)); // all full: drop on top
+        Quaternion rot = Quaternion.AngleAxis(Random.Range(0, 4) * 90f, layout.up) * layout.rotation; // right angles: fits a 9 cm spot
 
         var rb = piece.GetComponent<Rigidbody>();
         rb.isKinematic = false;
@@ -318,20 +378,31 @@ public class ShapeSorterGame : MonoBehaviour
     void FixedUpdate()
     {
         if (box == null) return;
-        var lights = new Lamp[holes.Count];
-        foreach (var h in holes) { h.shown = -1f; h.shownVolume = -1f; }
+        if (showDebug) foreach (var h in holes) h.dS = h.dV = h.dA = h.dR = h.dT = -1f;
         dotsUsed = 0;
 
+        var lights = new Lamp[holes.Count];
         foreach (var p in pieces)
         {
             if (p == null) continue;
             bool held = p.IsHeld;
 
-            if (p.fitted != null && held) { p.fitted.fitted = null; p.fitted = null; p.snapTime = -1f; } // grabbed out
-            if (p.fitted != null) { StepSnap(p); continue; }
+            if (p.fitted != null && held) { p.fitted.fitted = null; p.fitted = null; p.snapTime = -1f; p.inside = false; } // grabbed out
+            if (p.fitted != null)
+            {
+                StepSnap(p);
+                // Volume check after the snap, until all of it is inside = green; then nothing more until grabbed.
+                if (p.snapTime < 0f && !p.inside)
+                {
+                    float v = VolumeScore(p, p.fitted);
+                    p.inside = v >= 1f;
+                    if (showDebug) p.fitted.dV = v;
+                }
+                continue;
+            }
 
-            // 1. Which hole is the shape on? 2. Right shape? (no: red, nothing else is measured)
-            // 3. Face check and volume check: either passes = green, else orange. 4. Green and let go: snap.
+            // 1. Which hole is the shape on (most volume, only holes whose band it is in)? 2. Right shape? (no: red)
+            // 3. Right shape: area check on that hole: orange; not held with area >= `area`: snap.
             int i = Locate(p);
             if (i >= 0)
             {
@@ -339,24 +410,14 @@ public class ShapeSorterGame : MonoBehaviour
                 Lamp l = Lamp.Red;
                 if (p.kind == h.kind)
                 {
-                    bool fits = false;
-                    if (useFaceCheck)
-                    {
-                        float overlap = FaceOverlap(p, h);
-                        h.shown = Mathf.Max(h.shown, overlap);
-                        fits = overlap >= fitOverlap;
-                    }
-                    if (useVolumeCheck)
-                    {
-                        float volume = VolumeScore(p, h);
-                        h.shownVolume = Mathf.Max(h.shownVolume, volume);
-                        fits |= volume >= volumeOverlap;
-                    }
-                    l = fits ? Lamp.Green : Lamp.Orange;
+                    float a = FaceOverlap(p, h);
+                    l = Lamp.Orange;
+                    bool snap = h.fitted == null && !held && a >= area;
+                    if (showDebug) h.dA = a;
+                    if (snap) StartSnap(p, h);
                 }
+
                 if (h.fitted == null && l > lights[i]) lights[i] = l;
-                // Guided snap: green and let go.
-                if (l == Lamp.Green && h.fitted == null && !held) StartSnap(p, h);
             }
 
             if (!held && !OnBoard(p.transform.position))
@@ -369,7 +430,8 @@ public class ShapeSorterGame : MonoBehaviour
 
         for (int i = 0; i < holes.Count; i++)
         {
-            var l = holes[i].fitted != null ? Lamp.Green : lights[i];
+            var f = holes[i].fitted;
+            var l = f != null ? (f.inside ? Lamp.Green : Lamp.Orange) : lights[i];
             var m = l == Lamp.Green ? green : l == Lamp.Orange ? orange : l == Lamp.Red ? red : white;
             if (holes[i].ring.sharedMaterial != m) holes[i].ring.sharedMaterial = m;
             if (holes[i].band.activeSelf != showDebug) holes[i].band.SetActive(showDebug);
@@ -377,21 +439,17 @@ public class ShapeSorterGame : MonoBehaviour
             {
                 holes[i].label.gameObject.SetActive(showDebug);
                 var h = holes[i];
-                // Rounded down, so "90%" really means 90% or more.
-                string text = "";
-                if (h.shown >= 0f) text = "F " + Mathf.FloorToInt(h.shown * 100f) + "%";
-                if (h.shownVolume >= 0f) text += (text == "" ? "" : " / ") + "V " + Mathf.FloorToInt(h.shownVolume * 100f) + "%";
-                h.label.text = h.fitted != null ? "fitted" : text == "" ? "-" : text;
-            }
-            if (holes[i].drawnBand != band) // slider moved: redraw the debug wire
-            {
-                holes[i].drawnBand = band;
-                foreach (Transform e in holes[i].band.transform) Destroy(e.gameObject);
-                WirePrism(holes[i].band.transform, holes[i].cut, -PocketDepth, band, debugBand);
+                if (showDebug) h.label.text = $"s {Num(h.dS, "%")}\nv {Num(h.dV, "%")}\na {Num(h.dA, "%")}\nr {Num(h.dR, "°")}\nt {Num(h.dT, "°")}";
             }
         }
         for (int i = dotsUsed; i < debugDots.Count; i++)
             if (debugDots[i].gameObject.activeSelf) debugDots[i].gameObject.SetActive(false);
+
+        if (!allFittedSent && holes.Count > 0 && holes.TrueForAll(x => x.fitted != null && x.fitted.inside))
+        {
+            allFittedSent = true;
+            AllFitted?.Invoke();
+        }
     }
 
     // The faces that fit a hole, as (axis through the face, local sample points on the face plane).
@@ -437,81 +495,96 @@ public class ShapeSorterGame : MonoBehaviour
         return list.ToArray();
     }
 
-    // The hole this shape is on, or -1: the hole holding most of the shape's volume (its hole volume reaches from
-    // the pocket floor to `band` above the entrance), or else the hole whose volume touches any part of the shape
-    // (e.g. a shape lying across it). This only finds the hole; nothing is scored here.
+    // The hole this shape is on, or -1: of the holes whose band it is in (quick box test first, so only those holes
+    // are measured), the one holding most of the shape's volume.
     int Locate(ShapeSorterPiece p)
     {
         int best = -1;
         float most = 0f;
+        var shapeBounds = p.Rend.bounds;
         for (int i = 0; i < holes.Count; i++)
         {
-            Vector3 local = holes[i].t.InverseTransformPoint(p.transform.position);
-            if (new Vector2(local.x, local.z).sqrMagnitude > 0.1f * 0.1f || local.y > 0.1f) continue; // not near
+            if (!shapeBounds.Intersects(holes[i].bandBounds)) continue; // not in this hole's band: not measured
             float v = VolumeScore(p, holes[i]);
             if (v > most) { most = v; best = i; }
         }
-        if (best >= 0) return best;
-
-        var cols = p.GetComponentsInChildren<Collider>();
-        for (int i = 0; i < holes.Count; i++)
-        {
-            var h = holes[i];
-            Vector3 local = h.t.InverseTransformPoint(p.transform.position);
-            if (new Vector2(local.x, local.z).sqrMagnitude > 0.1f * 0.1f || local.y > 0.1f) continue;
-            foreach (var z in h.zone)
-            {
-                Vector3 w = h.t.TransformPoint(z);
-                foreach (var col in cols) // point inside any part of the shape
-                    if (!col.isTrigger && (col.ClosestPoint(w) - w).sqrMagnitude < 1e-8f) return i;
-            }
-        }
-        return -1;
+        if (showDebug && best >= 0) holes[best].dS = most;
+        return best;
     }
 
-    // Face check (right shape only): for each face pair that fits the hole, with its axis roughly vertical and
-    // either face centre in the hole volume, project BOTH faces straight down onto the hole; the pair scores the
-    // worse of the two. Returns the best pair's score (0 if none qualifies, e.g. lying on its side).
+    // Area check: for each face pair of the shape whose axis is within `axisAngle` of vertical and turned within
+    // `axisAngle` of a way it fits the hole, project the pair's faces that are in the band straight down onto the hole;
+    // score = the worse of them, each = share of the face over the opening (all of it over = 100%).
+    // Returns the best pair's score (0 if none).
     float FaceOverlap(ShapeSorterPiece p, Hole h)
     {
         float best = 0f;
-        Vector3 up = box.up;
+        Vector3 up = h.t.up;
+        Matrix4x4 toHole = h.t.worldToLocalMatrix * p.transform.localToWorldMatrix; // shape local -> hole local
         foreach (var face in Faces(p.kind))
         {
             Vector3 axis = p.transform.TransformDirection(face.axis);
-            if (Mathf.Abs(Vector3.Dot(axis, up)) < 0.5f) continue; // this axis is lying sideways
-            Vector3 c = p.transform.position, half = axis * (Size / 2);
-            Vector3 la = h.t.InverseTransformPoint(c - half), lb = h.t.InverseTransformPoint(c + half);
-            bool aIn = la.y >= -PocketDepth - 0.005f && la.y <= band && new Vector2(la.x, la.z).sqrMagnitude < Size * Size;
-            bool bIn = lb.y >= -PocketDepth - 0.005f && lb.y <= band && new Vector2(lb.x, lb.z).sqrMagnitude < Size * Size;
-            if (!aIn && !bIn) continue;
-            best = Mathf.Max(best, Mathf.Min(FaceScore(p, face, -1f, h), FaceScore(p, face, 1f, h)));
+            float tilt = Mathf.Min(Vector3.Angle(axis, up), Vector3.Angle(-axis, up));
+            bool flattest = showDebug && (h.dT < 0f || tilt < h.dT); // debug shows the axis closest to vertical
+            if (flattest) { h.dT = tilt; h.dR = -1f; }
+            if (tilt > axisAngle) continue;
+            float turn = TurnAngle(p, h, face.axis);
+            if (flattest) h.dR = turn;
+            if (turn > axisAngle) continue;
+            float score = 1f;
+            bool any = false;
+            foreach (var sign in new[] { -1f, 1f })
+            {
+                Vector3 l = toHole.MultiplyPoint3x4(face.axis * sign * (Size / 2)); // face centre
+                if (l.y < -PocketDepth - 0.005f || l.y > Band || new Vector2(l.x, l.z).sqrMagnitude > Size * Size) continue;
+                any = true;
+                float f = FaceScore(toHole, face, sign, h);
+                score = Mathf.Min(score, f);
+            }
+            if (any) best = Mathf.Max(best, score);
         }
         return best;
     }
 
-    // How well one face (sign = which end of the axis) projected straight down matches the hole:
-    // the smaller of "share of the face over the hole opening" and "share of the hole covered by the face".
-    float FaceScore(ShapeSorterPiece p, Face face, float sign, Hole h)
+    // How far the shape is turned (around the face pair's axis) from the nearest way it fits the hole with that axis
+    // up, in degrees (180 if it can't fit with that axis up). Stops early once it is within `axisAngle`, unless debug.
+    float TurnAngle(ShapeSorterPiece p, Hole h, Vector3 localAxis)
+    {
+        Vector3 up = h.t.up;
+        Vector3 r = Vector3.Cross(localAxis, Mathf.Abs(localAxis.y) > 0.9f ? Vector3.right : Vector3.up).normalized;
+        Vector3 mine = Vector3.ProjectOnPlane(p.transform.rotation * r, up);
+        float min = 180f;
+        foreach (var q in FitRotations(p.kind))
+        {
+            Quaternion c = h.t.rotation * q;
+            if (Mathf.Abs(Vector3.Dot(c * localAxis, up)) < 0.99f) continue; // fits with another axis up
+            min = Mathf.Min(min, Vector3.Angle(mine, Vector3.ProjectOnPlane(c * r, up)));
+            if (min <= axisAngle && !showDebug) break;
+        }
+        return min;
+    }
+
+    // Debug number: % rounded down ("90%" means 90% or more), degrees rounded; "-" if not calculated this step.
+    static string Num(float v, string unit) =>
+        v < 0f ? "-" : unit == "%" ? Mathf.FloorToInt(v * 100f) + "%" : Mathf.RoundToInt(v) + unit;
+
+    // Show Debug on / off (for a button).
+    [ContextMenu("Toggle Debug")]
+    public void ToggleDebug() => showDebug = !showDebug;
+
+    // Share of the face's sample points that lie over the hole opening, projected straight down.
+    float FaceScore(Matrix4x4 toHole, Face face, float sign, Hole h)
     {
         Vector3 offset = face.axis * sign * (Size / 2);
         int over = 0;
         foreach (var pt in face.points)
         {
-            Vector3 l = h.t.InverseTransformPoint(p.transform.TransformPoint(pt + offset));
+            Vector3 l = toHole.MultiplyPoint3x4(pt + offset);
             bool hit = Inside(h.cut, new Vector2(l.x, l.z));
             if (hit) over++;
             if (showDebug) Dot(h.t.TransformPoint(new Vector3(l.x, 0.003f, l.z)), hit);
         }
-        var poly = new Vector2[face.outline.Length];
-        for (int i = 0; i < poly.Length; i++)
-        {
-            Vector3 l = h.t.InverseTransformPoint(p.transform.TransformPoint(face.outline[i] + offset));
-            poly[i] = new Vector2(l.x, l.z);
-        }
-        int covered = 0;
-        foreach (var q in h.samples) if (Inside(poly, q)) covered++;
-        return Mathf.Min((float)over / face.points.Length, (float)covered / h.samples.Length);
+        return (float)over / face.points.Length;
     }
 
     // ------------------------------------------------------------------ volume check
@@ -531,7 +604,7 @@ public class ShapeSorterGame : MonoBehaviour
         return volumePoints[k] = list.ToArray();
     }
 
-    // Share of the shape's volume inside the hole volume (the cut-out outline from the pocket floor up to `band`).
+    // Share of the shape's volume inside the hole volume (the cut-out outline from the pocket floor up to 2.5 cm).
     // A shape sitting down in its hole scores about 100%; one resting on the lid at most band / 7 cm.
     float VolumeScore(ShapeSorterPiece p, Hole h)
     {
@@ -540,7 +613,7 @@ public class ShapeSorterGame : MonoBehaviour
         foreach (var pt in pts)
         {
             Vector3 l = h.t.InverseTransformPoint(p.transform.TransformPoint(pt));
-            if (l.y >= -PocketDepth - 0.005f && l.y <= band && Inside(h.cut, new Vector2(l.x, l.z))) inside++;
+            if (l.y >= -PocketDepth - 0.005f && l.y <= Band && Inside(h.cut, new Vector2(l.x, l.z))) inside++;
         }
         return (float)inside / pts.Length;
     }
@@ -555,12 +628,25 @@ public class ShapeSorterGame : MonoBehaviour
         return inside;
     }
 
-    // ------------------------------------------------------------------ guided snap
+    // World box around the hole volume: the cut-out, from the pocket floor up to 2.5 cm above the entrance.
+    void BandBounds(Hole h)
+    {
+        var b = new Bounds(h.t.TransformPoint(new Vector3(h.cut[0].x, Band, h.cut[0].y)), Vector3.zero);
+        foreach (var c in h.cut)
+            foreach (var y in new[] { -PocketDepth, Band })
+                b.Encapsulate(h.t.TransformPoint(new Vector3(c.x, y, c.y)));
+        h.bandBounds = b;
+    }
 
+    // ------------------------------------------------------------------ snap
+
+    // Let go with enough area: moves the shape into the hole (0.15 s), turned to the nearest way it fits. Then
+    // physics takes over and the volume check decides green.
     void StartSnap(ShapeSorterPiece p, Hole h)
     {
         h.fitted = p;
         p.fitted = h;
+        p.inside = false;
         var rb = p.GetComponent<Rigidbody>();
         rb.isKinematic = true;
 
@@ -585,15 +671,20 @@ public class ShapeSorterGame : MonoBehaviour
         p.snapTime += Time.fixedDeltaTime;
         float k = Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(p.snapTime / SnapDuration));
         var rb = p.GetComponent<Rigidbody>();
+        rb.isKinematic = true;
         rb.MovePosition(Vector3.Lerp(p.snapFromPos, p.snapToPos, k));
         rb.MoveRotation(Quaternion.Slerp(p.snapFromRot, p.snapToRot, k));
         if (k >= 1f) { p.snapTime = -1f; rb.isKinematic = false; } // now it just rests in its pocket
     }
 
     // Every rotation (relative to the hole) in which the shape fits it.
+    static readonly Dictionary<ShapeKind, List<Quaternion>> fitRotations = new Dictionary<ShapeKind, List<Quaternion>>();
+
     static List<Quaternion> FitRotations(ShapeKind k)
     {
+        if (fitRotations.TryGetValue(k, out var cached)) return cached;
         var list = new List<Quaternion>();
+        fitRotations[k] = list;
         if (k == ShapeKind.Square || k == ShapeKind.Rectangle)
         {
             // All 24 right-angle turns; the rectangle keeps those where its outline lines up with the hole.
@@ -669,24 +760,27 @@ public class ShapeSorterGame : MonoBehaviour
     }
 
     // Debug: a small world-space text.
-    static TextMesh Label(Transform parent, Vector3 localPos)
+    static TextMeshPro Label(Transform parent, Vector3 localPos)
     {
-#if UNITY_2022_2_OR_NEWER
-        var font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
-#else
-        var font = Resources.GetBuiltinResource<Font>("Arial.ttf");
-#endif
-        if (font == null) return null;
-        var go = new GameObject("Debug Overlap");
+        var go = new GameObject("Debug Info");
         go.transform.SetParent(parent, false);
+        var t = go.AddComponent<TextMeshPro>(); // works in VR builds (single pass); turns the Transform into a RectTransform
         go.transform.localPosition = localPos;
-        var t = go.AddComponent<TextMesh>();
-        t.font = font;
-        t.GetComponent<MeshRenderer>().sharedMaterial = font.material;
-        t.fontSize = 48;
-        t.characterSize = 0.004f;
-        t.anchor = TextAnchor.MiddleCenter;
+        t.rectTransform.sizeDelta = new Vector2(0.24f, 0.16f);
+        t.alignment = TextAlignmentOptions.Bottom;
+        t.enableAutoSizing = true;
+        t.fontSizeMin = 0.01f;
+        t.fontSizeMax = 0.12f;
         t.color = Color.white;
+        t.outlineWidth = 0.2f;
+        t.outlineColor = Color.black;
+        // Drawn on top of everything (no depth test), so it shows through the box and the shapes.
+        var mat = new Material(t.fontSharedMaterial);
+        var overlay = Shader.Find("TextMeshPro/Distance Field Overlay");
+        if (overlay != null) mat.shader = overlay;
+        mat.SetFloat("unity_GUIZTestMode", (float)UnityEngine.Rendering.CompareFunction.Always);
+        mat.renderQueue = 4000;
+        t.fontSharedMaterial = mat;
         go.SetActive(false);
         return t;
     }
@@ -720,21 +814,299 @@ public class ShapeSorterGame : MonoBehaviour
         }
     }
 
+    // ------------------------------------------------------------------ layout (built in the editor)
+
+    static readonly Color Wood = new Color(0.25f, 0.13f, 0.07f), LidWood = new Color(0.42f, 0.16f, 0.09f);
+
+    // Carpets, the closed box and the buttons, under a "Layout" child of this surface at the centre of its top face.
+    // Rebuilds everything.
+    void BuildLayout()
+    {
+        if (layout != null) Kill(layout.gameObject);
+        var r = GetComponent<Renderer>();
+        template = r != null ? r.sharedMaterial : null;
+        slippery = Slippery();
+
+        // Child of this surface, on its top face. The surface is scaled flat (e.g. 1.38 x 0.01 x 0.63), so the holder
+        // gets the inverse scale: everything under it is back to normal size and never squashed.
+        layout = new GameObject("Layout").transform;
+        layout.SetParent(transform, false);
+        var b = LocalBounds();
+        layout.localPosition = b.center + Vector3.up * b.extents.y;
+        layout.localRotation = Quaternion.identity;
+        var sc = transform.localScale;
+        layout.localScale = new Vector3(1f / sc.x, 1f / sc.y, 1f / sc.z);
+
+        var ch = CarpetHalf;
+        Part("Box Carpet", layout, new Vector3(0, BoxCarpetT / 2, 0), new Vector3(ch.x * 2, BoxCarpetT, ch.y * 2), Mat(BoxCarpetColor));
+        var mat = Mat(PiecesCarpetColor);
+        foreach (var side in new[] { -1f, 1f })
+            Part("Pieces Carpet", layout, new Vector3(side * (ch.x + piecesCarpetGap + MatW / 2), MatT / 2, 0), new Vector3(MatW, MatT, MatD), mat);
+
+        box = new GameObject("Shape Sorter").transform;
+        box.SetParent(layout, false);
+        box.localPosition = Vector3.up * BoxCarpetT; // stands on its carpet
+        BuildBoxBody();
+
+        var baseMat = Mat(new Color(0.55f, 0.42f, 0.18f)); // brass
+        var capMat = Mat(new Color(0.6f, 0.08f, 0.06f));   // red enamel
+        bool pokeOk = true;
+        float z = -(ch.y + buttonDistance + ButtonD / 2);
+        for (int i = 0; i < buttons.Count; i++)
+        {
+            float x = (i - (buttons.Count - 1) / 2f) * (ButtonW + buttonGap);
+            pokeOk &= BuildButton(i, new Vector3(x, 0, z), baseMat, capMat);
+        }
+        if (!pokeOk) Debug.LogWarning("[ShapeSorter] Meta Interaction SDK not found (or changed): the buttons can't be poked.");
+
+        // Blank paper in front of the buttons (further toward -Z). Things (a clock, text...) go on it as children of
+        // Paper: its origin is the middle of the paper's top, unscaled, x = width, z = depth, -Z edge toward the player.
+        float paperZ = z - (ButtonD / 2 + LabelGap + LabelH) - paperDistance - paperSize.y / 2;
+        paper = new GameObject("Paper").transform;
+        paper.SetParent(layout, false);
+        paper.localPosition = new Vector3(0, PaperT, paperZ);
+        Part("Sheet", paper, new Vector3(0, -PaperT / 2, 0), new Vector3(paperSize.x, PaperT, paperSize.y), Mat(new Color(0.93f, 0.89f, 0.78f)), false);
+
+        // Text on the paper: the box size in the main menu, the clock during a round.
+        var dgo = new GameObject("Display");
+        dgo.transform.SetParent(paper, false);
+        display = dgo.AddComponent<TextMeshPro>(); // turns the Transform into a RectTransform, so place it after
+        dgo.transform.localPosition = new Vector3(0, 0.0005f, 0);
+        dgo.transform.localRotation = Quaternion.Euler(90, 0, 0); // flat, readable from the -Z side
+        display.rectTransform.sizeDelta = paperSize - Vector2.one * 0.01f; // 5 mm margin
+        display.alignment = TextAlignmentOptions.Center;
+        display.enableAutoSizing = true;
+        display.fontSizeMin = 0.01f;
+        display.fontSizeMax = 0.5f;
+        display.color = new Color(0.12f, 0.08f, 0.05f);
+        display.text = "2 X " + boxColumns;
+#if UNITY_6000_0_OR_NEWER
+        display.textWrappingMode = TextWrappingModes.NoWrap;
+#else
+        display.enableWordWrapping = false;
+#endif
+    }
+
+    // The paper in front of the buttons: put displays on it as children (see BuildLayout). Its size is paperSize.
+    public Transform Paper => paper;
+
+    // Box, same look as before: a walnut body (1 cm inset) under a 2 cm mahogany lid that overhangs it.
+    // Built from parts that only touch, never overlap: a solid base up to the pocket floors, thin walls up to the
+    // lid, the lid's frame (always there) and, inside it, either one plain slab (closed) or one tile per hole with a
+    // real cut-out and pocket walls (GenerateHoles). Everything is closed, so nothing gets stuck inside.
+    void BuildBoxBody()
+    {
+        for (int i = box.childCount - 1; i >= 0; i--) Kill(box.GetChild(i).gameObject);
+        holes.Clear();
+        debugDots.Clear();
+        if (slippery == null) slippery = Slippery();
+
+        int cols = Mathf.Clamp(columns, 2, 5), rows = 2;
+        boxColumns = cols;
+        var half = BoxHalf(cols);
+        var wood = Mat(Wood);
+        float floorY = LidTop - PocketDepth, wallTop = LidTop - LidT;
+        float gx = cols * Spacing / 2, gz = rows * Spacing / 2; // tile grid
+        float bx = half.x - Inset, bz = half.y - Inset;         // body
+        Block("Base", -bx, bx, 0f, floorY, -bz, bz, wood);
+        foreach (var sx in new[] { -1f, 1f })
+            Block("Wall", Mathf.Min(sx * gx, sx * bx), Mathf.Max(sx * gx, sx * bx), floorY, wallTop, -bz, bz, wood);
+        foreach (var sz in new[] { -1f, 1f })
+            Block("Wall", -gx, gx, floorY, wallTop, Mathf.Min(sz * gz, sz * bz), Mathf.Max(sz * gz, sz * bz), wood);
+        var lidWood = Mat(LidWood);
+        foreach (var sx in new[] { -1f, 1f })
+            Block("Lid Frame", Mathf.Min(sx * gx, sx * half.x), Mathf.Max(sx * gx, sx * half.x), wallTop, LidTop, -half.y, half.y, lidWood);
+        foreach (var sz in new[] { -1f, 1f })
+            Block("Lid Frame", -gx, gx, wallTop, LidTop, Mathf.Min(sz * gz, sz * half.y), Mathf.Max(sz * gz, sz * half.y), lidWood);
+        CloseLid();
+    }
+
+    // Fills the lid's frame with one plain slab (no holes).
+    void CloseLid()
+    {
+        if (slippery == null) slippery = Slippery();
+        float gx = boxColumns * Spacing / 2, gz = Spacing; // tile grid (2 rows)
+        lid = Block("Lid", -gx, gx, LidTop - LidT, LidTop, -gz, gz, Mat(LidWood));
+    }
+
+    // One button: brass base, red cap, poke surface on the cap's top, name on the surface in front (toward -Z).
+    bool BuildButton(int i, Vector3 pos, Material baseMat, Material capMat)
+    {
+        var b = buttons[i];
+        var go = new GameObject("Button " + (i + 1) + " (" + b.name + ")");
+        go.transform.SetParent(layout, false);
+        go.transform.localPosition = pos;
+
+        Part("Base", go.transform, new Vector3(0, ButtonBaseT / 2, 0), new Vector3(ButtonW + 0.006f, ButtonBaseT, ButtonD + 0.006f), baseMat);
+        var cap = Part("Cap", go.transform, new Vector3(0, ButtonBaseT + ButtonCapT / 2, 0), new Vector3(ButtonW, ButtonCapT, ButtonD), capMat, false);
+
+        var tb = go.AddComponent<TableButton>();
+        tb.owner = this;
+        tb.index = i;
+        tb.cap = cap.transform;
+
+        // Name, lying flat on the surface in front of the button, readable from the -Z side.
+        var label = new GameObject("Label");
+        label.transform.SetParent(go.transform, false);
+        var tmp = label.AddComponent<TextMeshPro>(); // turns the Transform into a RectTransform, so place it after
+        const float labelH = LabelH;
+        label.transform.localPosition = new Vector3(0, 0.0008f, -(ButtonD / 2 + LabelGap + labelH / 2));
+        label.transform.localRotation = Quaternion.Euler(90, 0, 0);
+        tmp.rectTransform.sizeDelta = new Vector2(Mathf.Max((ButtonW + buttonGap) - 0.01f, ButtonW * 2), labelH);
+        tmp.text = b.name;
+        tmp.alignment = TextAlignmentOptions.Center;
+        tmp.enableAutoSizing = true;
+        tmp.fontSizeMin = 0.01f;
+        tmp.fontSizeMax = 0.14f;
+        tmp.color = new Color(0.95f, 0.85f, 0.55f);
+#if UNITY_6000_0_OR_NEWER
+        tmp.textWrappingMode = TextWrappingModes.NoWrap;
+#else
+        tmp.enableWordWrapping = false;
+#endif
+
+        // Poke surface at the top of the cap; its normal (blue arrow) points up, toward the finger.
+        var surface = new GameObject("Poke Surface");
+        surface.transform.SetParent(go.transform, false);
+        surface.transform.localPosition = new Vector3(0, ButtonBaseT + ButtonCapT, 0);
+        surface.transform.localRotation = Quaternion.LookRotation(Vector3.up, Vector3.forward);
+        return AddPoke(go, surface);
+    }
+
+    // Called by the buttons.
+    public void PressButton(int i)
+    {
+        if (i >= 0 && i < buttons.Count) buttons[i].onPressed.Invoke();
+    }
+
+    // Same parts as Interaction SDK's poke button: PlaneSurface + BoundsClipper + ClippedPlaneSurface on the surface,
+    // PokeInteractable + InteractableUnityEventWrapper on the button. Added by name so this compiles without the SDK.
+    static bool AddPoke(GameObject button, GameObject surface)
+    {
+        try
+        {
+            var tPlane = FindType("Oculus.Interaction.Surfaces.PlaneSurface");
+            var tClipper = FindType("Oculus.Interaction.Surfaces.BoundsClipper");
+            var tIClipper = FindType("Oculus.Interaction.Surfaces.IBoundsClipper");
+            var tClipped = FindType("Oculus.Interaction.Surfaces.ClippedPlaneSurface");
+            var tPoke = FindType("Oculus.Interaction.PokeInteractable");
+            var tWrap = FindType("Oculus.Interaction.InteractableUnityEventWrapper");
+            if (tPlane == null || tClipper == null || tIClipper == null || tClipped == null || tPoke == null || tWrap == null) return false;
+
+            var plane = surface.AddComponent(tPlane);
+            var facing = tPlane.GetProperty("Facing");
+            facing.SetValue(plane, Enum.Parse(facing.PropertyType, "Forward"));
+            tPlane.GetProperty("DoubleSided")?.SetValue(plane, false);
+
+            var clipper = surface.AddComponent(tClipper);
+            tClipper.GetProperty("Position").SetValue(clipper, Vector3.zero);
+            tClipper.GetProperty("Size").SetValue(clipper, new Vector3(ButtonW, ButtonD, 0.02f));
+
+            var clipped = surface.AddComponent(tClipped);
+            var list = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(tIClipper));
+            list.Add(clipper);
+            tClipped.GetMethod("InjectAllClippedPlaneSurface").Invoke(clipped, new object[] { plane, list });
+
+            var poke = button.AddComponent(tPoke);
+            tPoke.GetMethod("InjectAllPokeInteractable").Invoke(poke, new object[] { clipped });
+
+            var wrap = button.AddComponent(tWrap);
+            tWrap.GetMethod("InjectAllInteractableUnityEventWrapper").Invoke(wrap, new object[] { poke });
+#if UNITY_EDITOR
+            foreach (var c in new[] { plane, clipper, clipped, poke, wrap }) EditorUtility.SetDirty(c);
+#endif
+            return true;
+        }
+        catch (Exception e)
+        {
+            Debug.LogWarning("[ShapeSorter] Couldn't set up poking: " + e.Message);
+            return false;
+        }
+    }
+
+    static Type FindType(string fullName)
+    {
+        foreach (var a in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            var t = a.GetType(fullName);
+            if (t != null) return t;
+        }
+        return null;
+    }
+
+    static PhysicMat Slippery() =>
+        new PhysicMat { name = "Slippery", dynamicFriction = 0.1f, staticFriction = 0.1f, frictionCombine = PhysicMaterialCombine.Minimum };
+
+    static void Kill(UnityEngine.Object o)
+    {
+        if (Application.isPlaying) Destroy(o);
+        else DestroyImmediate(o);
+    }
+
+#if UNITY_EDITOR
+    // Added, or a setting changed (also runs when the scene opens: then nothing changed, so nothing is rebuilt).
+    void Reset() => Schedule();
+    void OnValidate() => Schedule();
+
+    void Schedule()
+    {
+        if (Application.isPlaying) return;
+        EditorApplication.delayCall -= DelayedBuild; // objects can't be made inside OnValidate
+        EditorApplication.delayCall += DelayedBuild;
+    }
+
+    void DelayedBuild()
+    {
+        if (this == null || Application.isPlaying || EditorApplication.isPlayingOrWillChangePlaymode) return;
+        if (EditorUtility.IsPersistent(this) || PrefabUtility.IsPartOfPrefabAsset(this)) return;
+        if (layout != null && box != null && builtFor == Signature()) return;
+        RebuildLayout();
+    }
+
+    string Signature()
+    {
+        var s = new System.Text.StringBuilder();
+        s.Append(Mathf.Clamp(columns, 2, 5)).Append(BoxCarpetMargin).Append(BoxCarpetColor).Append(piecesCarpetGap)
+         .Append(PiecesCarpetColor).Append(buttonDistance).Append(buttonGap).Append(paperSize).Append(paperDistance)
+         .Append(LocalBounds().ToString("F4")).Append(transform.localScale.ToString("F4"));
+        foreach (var b in buttons) s.Append('|').Append(b.name);
+        return s.ToString();
+    }
+
+    [ContextMenu("Rebuild Layout")]
+    public void RebuildLayout()
+    {
+        if (Application.isPlaying) { Debug.LogWarning("[ShapeSorter] Rebuild the layout in the editor, not in Play mode."); return; }
+        BuildLayout();
+        builtFor = Signature();
+        EditorUtility.SetDirty(this);
+        EditorSceneManager.MarkSceneDirty(gameObject.scene);
+    }
+#endif
+
     // Solid box part between the given local coordinates.
     PhysicMat slippery;
 
-    void Block(string name, float x0, float x1, float y0, float y1, float z0, float z1, Material mat) =>
+    GameObject Block(string name, float x0, float x1, float y0, float y1, float z0, float z1, Material mat) =>
         Cube(name, new Vector3((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2), new Vector3(x1 - x0, y1 - y0, z1 - z0), mat);
 
-    void Cube(string name, Vector3 localPos, Vector3 size, Material mat)
+    GameObject Cube(string name, Vector3 localPos, Vector3 size, Material mat)
+    {
+        var go = Part(name, box, localPos, size, mat);
+        go.GetComponent<Collider>().sharedMaterial = slippery;
+        return go;
+    }
+
+    static GameObject Part(string name, Transform parent, Vector3 localPos, Vector3 size, Material mat, bool collider = true)
     {
         var go = GameObject.CreatePrimitive(PrimitiveType.Cube); // keeps its BoxCollider: solid
         go.name = name;
-        go.transform.SetParent(box, false);
+        go.transform.SetParent(parent, false);
         go.transform.localPosition = localPos;
         go.transform.localScale = size;
         go.GetComponent<Renderer>().sharedMaterial = mat;
-        go.GetComponent<Collider>().sharedMaterial = slippery;
+        if (!collider) DestroyImmediate(go.GetComponent<Collider>());
+        return go;
     }
 
     static GameObject Child(string name, Transform parent, Mesh mesh, Material mat)
